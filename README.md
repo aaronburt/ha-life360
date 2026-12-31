@@ -163,6 +163,12 @@ Copy the value from LIFE360_AUTH_TOKEN and enter it into the corresponding box o
 (Note that the "Token type" is almost certainly "Bearer", so leave that default value as-is.)
 You can put whatever you want in the "Account identifier" box.
 
+### Offline Accounts
+
+If requests using an account have been failing for about five minutes, a repair issue will be created (see Settings -> Repairs).
+This includes when the access token has expired, when the server is refusing or limiting requests, and when it cannot be reached.
+The issue will be removed automatically once data is received again.
+
 ## Versions
 
 This custom integration supports HomeAssistant versions 2026.7 or newer.

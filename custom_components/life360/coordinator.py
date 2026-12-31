@@ -5,6 +5,7 @@ from collections.abc import Callable, Coroutine, Iterable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum, auto
 from functools import partial
 import logging
@@ -12,13 +13,25 @@ from math import ceil
 from typing import Any, TypeVar, TypeVarTuple, cast, override
 
 from aiohttp import ClientSession
-from life360 import Life360Error, LoginError, NotFound, NotModified, RateLimited
+from life360 import (
+    Life360Error,
+    LoginError,
+    NotFound,
+    NotModified,
+    RateLimited,
+    Unauthorized,
+)
 from propcache.api import cached_property
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.issue_registry import IssueSeverity, async_create_issue
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.issue_registry import (
+    IssueSeverity,
+    async_create_issue,
+    async_delete_issue,
+)
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -29,6 +42,8 @@ from .const import (
     LOGIN_ERROR_RETRY_DELAY,
     LTD_LOGIN_ERROR_RETRY_DELAY,
     MAX_LTD_LOGIN_ERROR_RETRIES,
+    OFFLINE_CHECK_INTERVAL,
+    OFFLINE_ISSUE_DELAY,
     SIGNAL_ACCT_STATUS,
     UPDATE_INTERVAL,
 )
@@ -60,6 +75,17 @@ class AccountData:
     api: helpers.Life360
     failed: asyncio.Event
     online: bool = True
+    # Number of requests in progress, including any waiting to be retried.
+    requests: int = 0
+    # When requests started failing, if none have succeeded since.
+    failing_since: datetime | None = None
+    last_failure: datetime | None = None
+    last_exc: Exception | None = None
+
+
+def offline_issue_id(aid: AccountID) -> str:
+    """Return ID of repair issue used when account has been offline too long."""
+    return f"offline_{aid}"
 
 
 class LoginRateLimitErrResp(Enum):
@@ -101,6 +127,11 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
 
         self.config_entry.async_on_unload(
             self.config_entry.add_update_listener(self._config_entry_updated)
+        )
+        self.config_entry.async_on_unload(
+            async_track_time_interval(
+                hass, self._check_offline_accts, OFFLINE_CHECK_INTERVAL
+            )
         )
 
     @override
@@ -444,7 +475,9 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
         delay_reason = ""
         warned = False
 
-        failed = self._acct_data[aid].failed
+        acct = self._acct_data[aid]
+        failed = acct.failed
+        acct.requests += 1
         request_task: asyncio.Task[_R] | None = None
 
         async def cancel_request_if_failed(request: asyncio.Task[_R]) -> None:
@@ -511,15 +544,19 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
                     raise
 
                 except NotFound:
+                    self._request_succeeded(aid)
                     self._set_acct_exc(aid)
                     return RequestError.NOT_FOUND
 
                 except NotModified:
+                    self._request_succeeded(aid)
                     self._set_acct_exc(aid)
                     return RequestError.NOT_MODIFIED
 
                 except LoginError as exc:
                     self._acct_data[aid].session.cookie_jar.clear()
+                    if lrle_resp is LoginRateLimitErrResp.LTD_LOGIN_ERROR_RETRY:
+                        self._request_failed(aid, exc)
 
                     if lrle_resp is LoginRateLimitErrResp.RETRY or (
                         lrle_resp is LoginRateLimitErrResp.LTD_LOGIN_ERROR_RETRY
@@ -541,6 +578,13 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
                     return RequestError.NO_DATA
 
                 except Life360Error as exc:
+                    # It is normal for the server to refuse to provide the list of
+                    # Circles for a while, so don't count that as a failure.
+                    if (
+                        not isinstance(exc, RateLimited)
+                        or lrle_resp is LoginRateLimitErrResp.LTD_LOGIN_ERROR_RETRY
+                    ):
+                        self._request_failed(aid, exc)
                     if isinstance(exc, RateLimited):
                         if lrle_resp is not LoginRateLimitErrResp.SILENT:
                             self._set_acct_exc(aid)
@@ -560,6 +604,7 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
                         raise asyncio.CancelledError
                     if failed.is_set():
                         return RequestError.NO_DATA
+                    self._request_succeeded(aid)
                     self._set_acct_exc(aid)
                     return result
 
@@ -575,8 +620,62 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
                     await request_task
             raise
         finally:
+            acct.requests -= 1
             if warned:
                 _LOGGER.warning("Done trying to get response from Life360 for %s", aid)
+
+    def _request_succeeded(self, aid: AccountID) -> None:
+        """Record that server responded normally to a request."""
+        acct = self._acct_data[aid]
+        if acct.failing_since is None:
+            return
+        acct.failing_since = acct.last_failure = acct.last_exc = None
+        async_delete_issue(self.hass, DOMAIN, offline_issue_id(aid))
+
+    def _request_failed(self, aid: AccountID, exc: Exception) -> None:
+        """Record that a request failed."""
+        acct = self._acct_data[aid]
+        acct.last_failure = dt_util.utcnow()
+        acct.last_exc = exc
+        if acct.failing_since is None:
+            acct.failing_since = acct.last_failure
+
+    @callback
+    def _check_offline_accts(self, _: datetime) -> None:
+        """Create repair issue for any account that has been failing for too long."""
+        now = dt_util.utcnow()
+        for aid, acct in self._acct_data.items():
+            if acct.failing_since is None or acct.last_failure is None:
+                continue
+            if (
+                not acct.requests
+                and now - acct.last_failure >= OFFLINE_CHECK_INTERVAL
+                and any(
+                    other.failing_since is None
+                    for other_aid, other in self._acct_data.items()
+                    if other_aid != aid
+                )
+            ):
+                # Account is no longer being used because another one is providing the
+                # data, so there's no way to know if it's still failing.
+                self._request_succeeded(aid)
+                continue
+            if now - acct.failing_since < OFFLINE_ISSUE_DELAY:
+                continue
+            async_create_issue(
+                self.hass,
+                DOMAIN,
+                offline_issue_id(aid),
+                is_fixable=False,
+                is_persistent=False,
+                severity=IssueSeverity.ERROR,
+                translation_key=(
+                    "offline_unauthorized"
+                    if isinstance(acct.last_exc, Unauthorized)
+                    else "offline"
+                ),
+                translation_placeholders={"acct_id": aid},
+            )
 
     def _set_acct_exc(
         self,
@@ -724,6 +823,7 @@ class CirclesMembersDataUpdateCoordinator(DataUpdateCoordinator[CirclesMembersDa
         """Delete data previously created for each specified Life360 account."""
         for aid in aids:
             acct = self._acct_data.pop(aid)
+            async_delete_issue(self.hass, DOMAIN, offline_issue_id(aid))
             acct.session.detach()
 
 
