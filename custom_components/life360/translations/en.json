@@ -99,6 +99,14 @@
         "login_error": {
             "title": "Life360 Account Login Error",
             "description": "Account {acct_id} credentials must be updated.\n\nTo fix, [click here](/config/integrations/integration/life360) then click CONFIGURE and modify account."
+        },
+        "offline": {
+            "title": "Life360 is not providing location updates",
+            "description": "No data has been received using account {acct_id} for at least five minutes, so Member locations may be out of date. The server may be unreachable, or it may be refusing or limiting requests.\n\nThe integration will keep trying, and this message will go away once data is received again. See the system log for details."
+        },
+        "offline_unauthorized": {
+            "title": "Life360 access has expired",
+            "description": "The server is no longer accepting the access token for account {acct_id}, so Member locations may be out of date.\n\nTo fix, [click here](/config/integrations/integration/life360) then click CONFIGURE and modify account. This message will go away once data is received again."
         }
     },
     "options": {
